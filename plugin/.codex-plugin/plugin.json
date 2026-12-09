@@ -1,7 +1,8 @@
 {
   "interface": {
     "capabilities": [
-      "skills"
+      "skills",
+      "apps"
     ],
     "category": "Productivity",
     "composerIcon": "./assets/gpt-icon.png",
@@ -17,11 +18,12 @@
     "shortDescription": "Napisy, pełne transkrypcje i streszczenia filmów z YouTube."
   },
   "name": "gpt-621bdb44a60045b2c23255f69efc6c3d",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Pobiera napisy z YouTube. Czytaj pełną transkrypcję ze znacznikami czasu, poproś o streszczenie lub zapytaj o wybrany fragment.",
   "author": {
     "name": "Andrzej Sawoniewicz"
   },
   "keywords": [],
-  "skills": "./skills"
+  "skills": "./skills",
+  "apps": "./.app.json"
 }
