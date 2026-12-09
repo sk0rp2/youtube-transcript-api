@@ -1,0 +1,27 @@
+{
+  "interface": {
+    "capabilities": [
+      "skills"
+    ],
+    "category": "Productivity",
+    "composerIcon": "./assets/gpt-icon.png",
+    "defaultPrompt": [
+      "Summarize this YouTube video link",
+      "Extract subtitles and make a TL;DR",
+      "Explain this video from the transcript"
+    ],
+    "developerName": "Andrzej Sawoniewicz",
+    "displayName": "YouTube Transcribe",
+    "logo": "./assets/gpt-icon.png",
+    "longDescription": "Pobiera napisy z YouTube. Czytaj pełną transkrypcję ze znacznikami czasu, poproś o streszczenie lub zapytaj o wybrany fragment.",
+    "shortDescription": "Napisy, pełne transkrypcje i streszczenia filmów z YouTube."
+  },
+  "name": "gpt-621bdb44a60045b2c23255f69efc6c3d",
+  "version": "0.5.0",
+  "description": "Pobiera napisy z YouTube. Czytaj pełną transkrypcję ze znacznikami czasu, poproś o streszczenie lub zapytaj o wybrany fragment.",
+  "author": {
+    "name": "Andrzej Sawoniewicz"
+  },
+  "keywords": [],
+  "skills": "./skills"
+}

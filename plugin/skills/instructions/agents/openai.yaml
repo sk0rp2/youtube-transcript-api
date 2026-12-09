@@ -1,0 +1,4 @@
+interface:
+  default_prompt: Summarize this YouTube video link
+  display_name: YouTube Transcribe
+  short_description: Read full timestamped transcripts and summarize YouTube videos.
