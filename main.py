@@ -15,6 +15,7 @@ The API uses a simple API key mechanism. An API key must be provided in the
 not enforce authentication (useful during local development).
 """
 
+import asyncio
 import os
 import re
 import secrets
@@ -27,8 +28,9 @@ from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.security.api_key import APIKeyHeader
 from starlette.concurrency import run_in_threadpool
 
+from snapshots import Snapshots
 from mcp_server import OAuthConfig, build_mcp
-from youtube_transcript_api import CouldNotRetrieveTranscript, YouTubeTranscriptApi
+from youtube_transcript_api import CouldNotRetrieveTranscript, TranscriptsDisabled, YouTubeTranscriptApi
 
 load_dotenv()
 
@@ -51,8 +53,18 @@ async def lifespan(app):
     if mcp is None:
         yield
     else:
+        async def purge_expired():
+            while True:
+                await run_in_threadpool(snapshots.purge)
+                await asyncio.sleep(60)
+
         async with mcp.session_manager.run():
-            yield
+            async with asyncio.TaskGroup() as tasks:
+                cleanup = tasks.create_task(purge_expired())
+                try:
+                    yield
+                finally:
+                    cleanup.cancel()
 
 
 app = FastAPI(title="YouTube Transcript API", version="1.0.0", lifespan=lifespan)
@@ -96,7 +108,7 @@ def extract_video_id_from_url(url: str) -> Optional[str]:
     return None
 
 
-def fetch_best_transcript(video_id: str):
+def fetch_best_transcript(video_id: str, languages=None):
     """Fetch the best available transcript for a video.
 
     When ``TRANSCRIPT_LANGUAGES`` is configured, language order is respected
@@ -108,9 +120,9 @@ def fetch_best_transcript(video_id: str):
     transcript_list = YouTubeTranscriptApi().list(video_id)
     transcripts = list(transcript_list)
     if not transcripts:
-        raise CouldNotRetrieveTranscript(video_id)
+        raise TranscriptsDisabled(video_id)
 
-    for language_code in TRANSCRIPT_LANGUAGES:
+    for language_code in (languages or TRANSCRIPT_LANGUAGES):
         language_matches = [
             transcript for transcript in transcripts if transcript.language_code == language_code
         ]
@@ -242,5 +254,6 @@ def retrieve_transcript(video_id: str) -> dict:
 # root also preserves the SDK's /.well-known/oauth-protected-resource/mcp route.
 mcp = None
 if os.getenv("MCP_ENABLED", "false").lower() == "true":
-    mcp = build_mcp(OAuthConfig.from_env(), retrieve_transcript, extract_video_id_from_url)
+    snapshots = Snapshots(os.environ.get('TRANSCRIPT_DB', 'transcripts.sqlite3'))
+    mcp = build_mcp(OAuthConfig.from_env(), lambda video, langs: fetch_best_transcript(video, langs), extract_video_id_from_url, snapshots)
     app.mount("/", mcp.streamable_http_app())

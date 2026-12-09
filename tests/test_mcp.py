@@ -1,13 +1,16 @@
 import importlib
 import os
 import time
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
-from youtube_transcript_api import CouldNotRetrieveTranscript
+from youtube_transcript_api import TranscriptsDisabled
 
 import main
 from mcp_server import OAuthConfig, OAuthTokenVerifier
@@ -29,7 +32,9 @@ class MCPTestCase(unittest.TestCase):
         cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
     def setUp(self):
-        self.env = patch.dict(os.environ, ENV)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.env = patch.dict(os.environ, {**ENV, "TRANSCRIPT_DB": str(Path(tmp.name)/"db"), "MCP_ALLOWED_SUBJECTS": SUBJECT + ",other"})
         self.env.start()
         importlib.reload(main)
         self.keys = patch.object(main.mcp._token_verifier.jwks, "get_signing_key_from_jwt", return_value=Mock(key=self.key.public_key()))
@@ -58,18 +63,32 @@ class MCPTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn("serverInfo", response.json()["result"])
         tools = self.rpc("tools/list").json()["result"]["tools"]
-        self.assertEqual({t["name"] for t in tools}, {"get_transcript", "get_transcript_from_url", "extract_video_id_from_url"})
-        self.assertTrue(all(t["annotations"]["readOnlyHint"] for t in tools))
-        transcript = Mock(language="Polish")
-        transcript.to_raw_data.return_value = [{"text": "Zażółć gęślą jaźń"}]
-        with patch("main.fetch_best_transcript", return_value=transcript) as fetch:
-            for name, arguments in [("get_transcript", {"video_id": "dQw4w9WgXcQ"}), ("get_transcript_from_url", {"url": "https://youtu.be/dQw4w9WgXcQ"})]:
-                result = self.rpc("tools/call", {"name": name, "arguments": arguments}).json()["result"]
-                self.assertFalse(result.get("isError"))
-                self.assertEqual(result["structuredContent"]["text"], "Zażółć gęślą jaźń")
-            self.assertEqual(fetch.call_count, 2)
-        result = self.rpc("tools/call", {"name": "extract_video_id_from_url", "arguments": {"url": "https://youtu.be/dQw4w9WgXcQ"}}).json()["result"]
-        self.assertEqual(result["structuredContent"], {"videoId": "dQw4w9WgXcQ"})
+        self.assertEqual({t["name"] for t in tools}, {"get_transcript", "read_transcript"})
+        class Track(list):
+            language_code = "pl"
+            is_generated = False
+        track = Track(SimpleNamespace(start=i, duration=1, text=f"Segment {i}") for i in range(207))
+        def call(name, arguments, token=None):
+            return self.rpc("tools/call", {"name": name, "arguments": arguments}, token).json()["result"]
+        with patch("main.fetch_best_transcript", return_value=track) as fetch:
+            first = call("get_transcript", {"video": "https://youtu.be/dQw4w9WgXcQ", "languages": ["pl"]})["structuredContent"]
+            key = {"transcript_id": first["transcript_id"]}
+            self.assertEqual(call("read_transcript", key)["structuredContent"], first)
+            page = first
+            segments = list(page["segments"])
+            while page["next_cursor"]:
+                page = call("read_transcript", {**key, "cursor": page["next_cursor"]})["structuredContent"]
+                segments.extend(page["segments"])
+            self.assertEqual([s["text"] for s in segments], [s.text for s in track])
+            self.assertEqual([s["number"] for s in segments], list(range(1,208)))
+            self.assertTrue(call("read_transcript", {**key, "cursor":"bad"})["isError"])
+            self.assertTrue(call("read_transcript", key, self.token(sub="other"))["isError"])
+            import sqlite3
+            from contextlib import closing
+            with closing(sqlite3.connect(os.environ["TRANSCRIPT_DB"])) as db, db:
+                db.execute("UPDATE snapshots SET expires=0")
+            self.assertTrue(call("read_transcript", key)["isError"])
+            fetch.assert_called_once_with("dQw4w9WgXcQ", ["pl"])
 
     def test_authentication_on_all_transport_methods(self):
         for method in ("GET", "POST", "DELETE"):
@@ -105,13 +124,13 @@ class MCPTestCase(unittest.TestCase):
 
     def test_tool_errors_are_safe(self):
         with patch("main.fetch_best_transcript") as fetch:
-            for name, args in [("get_transcript", {"video_id": "invalid"}), ("get_transcript_from_url", {"url": "https://evil.example"})]:
+            for name, args in [("get_transcript", {"video": "invalid"}), ("get_transcript", {"video": "https://example.org"})]:
                 result = self.rpc("tools/call", {"name": name, "arguments": args}).json()["result"]
                 self.assertTrue(result["isError"])
             fetch.assert_not_called()
-        for error, expected in [(CouldNotRetrieveTranscript("dQw4w9WgXcQ"), "Transcript not available"), (RuntimeError("SECRET_INTERNAL_DATA"), "Unexpected error")]:
+        for error, expected in [(TranscriptsDisabled("dQw4w9WgXcQ"), "captions_unavailable"), (RuntimeError("SECRET_INTERNAL_DATA"), "upstream_unavailable")]:
             with patch("main.fetch_best_transcript", side_effect=error):
-                response = self.rpc("tools/call", {"name": "get_transcript", "arguments": {"video_id": "dQw4w9WgXcQ"}})
+                response = self.rpc("tools/call", {"name": "get_transcript", "arguments": {"video": "dQw4w9WgXcQ"}})
                 self.assertTrue(response.json()["result"]["isError"])
                 self.assertIn(expected, response.text)
                 self.assertNotIn("SECRET_INTERNAL_DATA", response.text)

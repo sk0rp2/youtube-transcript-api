@@ -1,6 +1,11 @@
 """Optional OAuth-protected MCP resource server; no authorization server is embedded."""
 
 import os
+import re
+from mcp.server.auth.middleware.auth_context import get_access_token
+from youtube_transcript_api import (AgeRestricted, NoTranscriptFound, RequestBlocked, TranscriptsDisabled,
+                                    VideoUnavailable, VideoUnplayable, YouTubeRequestFailed)
+from requests.exceptions import RequestException
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 from typing import Any
@@ -78,11 +83,17 @@ class OAuthTokenVerifier:
         return await run_in_threadpool(self._verify, token)
 
 
-def build_mcp(config, retrieve_transcript, extract_video_id):
+def build_mcp(config, fetch_track, extract_video_id, snapshots):
+    def owner():
+        token = get_access_token()
+        if not token or not token.subject:
+            raise ToolError("authentication_required")
+        return token.subject
+
     public_url = urlsplit(config.resource)
     origin = f"{public_url.scheme}://{public_url.netloc}"
     mcp = FastMCP(
-        "YouTube Transcript API", stateless_http=True, json_response=True,
+        "YouTube Transcribe", stateless_http=True, json_response=True,
         streamable_http_path="/mcp", max_request_body_size=65536,
         token_verifier=OAuthTokenVerifier(config),
         auth=AuthSettings(
@@ -98,28 +109,38 @@ def build_mcp(config, retrieve_transcript, extract_video_id):
     metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [SCOPE]}]}
 
     @mcp.tool(annotations=annotations, meta=metadata)
-    async def get_transcript(video_id: str) -> dict[str, Any]:
-        """Fetch available YouTube subtitles by 11-character video ID. Returns text and language, not a summary."""
-        from fastapi import HTTPException
+    async def get_transcript(video: str, languages: list[str] | None = None) -> dict[str, Any]:
+        """Fetch all available captions by YouTube URL or ID and return the first numbered page."""
+        video_id = video if re.fullmatch(r"[A-Za-z0-9_-]{11}", video) else extract_video_id(video)
+        if not video_id:
+            raise ToolError("invalid_input")
+        subject = owner()
         try:
-            return await run_in_threadpool(retrieve_transcript, video_id)
-        except HTTPException as exc:
-            raise ToolError(exc.detail) from None
+            track = await run_in_threadpool(fetch_track, video_id, languages)
+        except RequestBlocked:
+            raise ToolError("upstream_blocked") from None
+        except (VideoUnavailable, VideoUnplayable, AgeRestricted):
+            raise ToolError("video_unavailable") from None
+        except (TranscriptsDisabled, NoTranscriptFound):
+            raise ToolError("captions_unavailable") from None
+        except (RequestException, YouTubeRequestFailed) as exc:
+            cause = exc.__cause__ or exc.__context__ or exc
+            status = getattr(getattr(cause, 'response', None), "status_code", None)
+            code = {403: "upstream_blocked", 429: "rate_limited"}.get(status, "upstream_unavailable")
+            raise ToolError(code) from None
+        except Exception:
+            raise ToolError("upstream_unavailable") from None
+        try:
+            return await run_in_threadpool(snapshots.save, subject, video_id, track)
+        except ValueError:
+            raise ToolError("captions_unavailable") from None
 
     @mcp.tool(annotations=annotations, meta=metadata)
-    async def get_transcript_from_url(url: str) -> dict[str, Any]:
-        """Fetch available subtitles from a YouTube watch, short, live or youtu.be URL."""
-        video_id = extract_video_id(url)
-        if not video_id:
-            raise ToolError("Invalid YouTube URL")
-        return await get_transcript(video_id)
-
-    @mcp.tool(annotations=annotations, meta=metadata)
-    async def extract_video_id_from_url(url: str) -> dict[str, Any]:
-        """Extract the video ID from a supported YouTube URL without fetching it."""
-        video_id = extract_video_id(url)
-        if not video_id:
-            raise ToolError("Invalid YouTube URL")
-        return {"videoId": video_id}
+    async def read_transcript(transcript_id: str, cursor: str | None = None) -> dict[str, Any]:
+        """Read a saved transcript. Omit cursor to restart; null next_cursor marks the end."""
+        try:
+            return await run_in_threadpool(snapshots.read, owner(), transcript_id, cursor)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
 
     return mcp

@@ -92,16 +92,14 @@ Discovery: `/.well-known/oauth-protected-resource/mcp` (public). Unauthorized MC
 responses advertise it via `WWW-Authenticate`. The provider must separately
 publish OAuth/OIDC discovery and handle login, token issuance and refresh.
 
-Tools:
+YouTube Transcribe tools:
 
-- `get_transcript(video_id)`
-- `get_transcript_from_url(url)`
-- `extract_video_id_from_url(url)`
+- `get_transcript(video, languages?)` snapshots a complete caption track and returns its first 100 numbered segments, language, generated flag, transcript ID and total segment count.
+- `read_transcript(transcript_id, cursor?)` restarts at the beginning or returns the indicated page. A null next cursor marks completion. Re-read a partial page and skip through the last displayed segment number to resume in chat.
 
-The transport is stateless with JSON responses, using Streamable HTTP rather than
-the deprecated HTTP+SSE transport. It needs no sticky sessions or shared session
-storage. All tools are read-only and return structured data. No audio transcription
-or summarization service has been added; missing YouTube captions remain an error.
+Set `TRANSCRIPT_DB` to a SQLite file on a writable persistent volume. Run one replica with this volume. Snapshots belong to the authenticated subject, expire after 24 hours, and expired rows are purged every minute while running. Keep backups and volume access private.
+
+The private plugin source is in `plugin/`. After staging verifies the HTTPS MCP resource, run `python package_plugin.py https://HOST/mcp youtube-transcribe.zip` to build the ZIP for the existing plugin. Verify the archive and OAuth connection before updating the installed release.
 
 ### Tests
 
@@ -140,8 +138,7 @@ Use the verified external `/mcp` URL with `type: streamable-http` in the plugin'
 client registration/setup. Do not embed API keys, access tokens or client secrets
 in plugin files. A private plugin listing does not replace server authentication.
 Connect as an allowlisted subject, verify tools/list and fetch one known video.
-Reuse/update the existing YouTube Summary Assistant plugin if it is the intended
-integration, rather than creating an accidental duplicate.
+Update the existing private YouTube Summary Assistant release under its new display name YouTube Transcribe after staging and production verification.
 
 References:
 - https://developers.openai.com/plugins/build/auth
