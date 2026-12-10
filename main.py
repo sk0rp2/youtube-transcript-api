@@ -16,6 +16,8 @@ not enforce authentication (useful during local development).
 """
 
 import asyncio
+from dataclasses import dataclass
+import math
 import os
 import re
 import secrets
@@ -30,8 +32,11 @@ from starlette.concurrency import run_in_threadpool
 
 from snapshots import Snapshots
 from mcp_server import OAuthConfig, build_mcp
-from requests import Session
-from youtube_transcript_api import CouldNotRetrieveTranscript, NoTranscriptFound, TranscriptsDisabled
+from requests import Session, HTTPError
+from youtube_transcript_api import (
+    CouldNotRetrieveTranscript, FetchedTranscript, FetchedTranscriptSnippet,
+    NoTranscriptFound, RequestBlocked, TranscriptsDisabled,
+)
 from youtube_transcript_api._transcripts import TranscriptListFetcher
 
 load_dotenv()
@@ -134,10 +139,22 @@ def player_audio_language(player):
     return next(iter(original)) if len(original) == 1 else ""
 
 
+class PlayerBotChallenge(RequestBlocked):
+    """The player explicitly requested anti-bot verification."""
+
+
 class LanguageAwareFetcher(TranscriptListFetcher):
-    """Read audio metadata from the same player response as the captions (API 1.2.4)."""
+    """Read audio metadata from the player response containing the captions."""
 
     audio_language = ""
+
+    def _assert_playability(self, playability_status_data, video_id):
+        try:
+            super()._assert_playability(playability_status_data, video_id)
+        except RequestBlocked as exc:
+            if playability_status_data.get("status") == "LOGIN_REQUIRED" and type(exc) is RequestBlocked:
+                raise PlayerBotChallenge(video_id) from exc
+            raise
 
     def _extract_captions_json(self, innertube_data, video_id):
         captions = super()._extract_captions_json(innertube_data, video_id)
@@ -171,11 +188,58 @@ def select_track(video_id, transcript_list, audio_language, languages):
     raise NoTranscriptFound(video_id, [c for c in choices if c], transcript_list)
 
 
+@dataclass
+class ProviderTrack:
+    language_code: str
+    is_generated: bool
+
+
+class ProviderTranscript(FetchedTranscript):
+    """Existing captions retrieved from FreeTranscriptAPI."""
+
+
+def provider_json(session, endpoint, params):
+    response = session.get(f"https://api.freetranscriptapi.com/v1/{endpoint}",
+                           params=params, timeout=(5, 25), allow_redirects=False)
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise ValueError("Unexpected provider response")
+    return response.json()
+
+
+def fetch_provider_transcript(video_id, languages, audio_language):
+    with Session() as session:
+        params = {"video_url": video_id}
+        listing = provider_json(session, "languages", params)
+        tracks = [ProviderTrack(row["code"], row["auto_generated"]) for row in listing["languages"]
+                  if language_tag(row.get("code")) and isinstance(row.get("auto_generated"), bool)]
+        track = select_track(video_id, tracks, audio_language, languages)
+        payload = provider_json(session, "transcript", {**params, "lang": track.language_code})
+    if language_tag(payload.get("language")) != language_tag(track.language_code):
+        raise NoTranscriptFound(video_id, [track.language_code], tracks)
+    snippets = []
+    for row in payload["transcript"]:
+        text, start, duration = row["text"], row["start"], row["duration"]
+        if not isinstance(text, str) or not text.strip() or not all(
+            type(n) in (float, int) and math.isfinite(n) and n >= 0 for n in (start, duration)
+        ):
+            raise ValueError("Invalid caption segment")
+        snippets.append(FetchedTranscriptSnippet(text, start, duration))
+    if not snippets:
+        raise TranscriptsDisabled(video_id)
+    return ProviderTranscript(snippets, video_id, track.language_code, track.language_code, track.is_generated)
+
+
 def fetch_best_transcript(video_id: str, languages=None):
     with Session() as session:
         session.headers.update({"Accept-Language": "en-US"})
         fetcher = LanguageAwareFetcher(session, None)
-        tracks = fetcher.fetch(video_id)
+        try:
+            tracks = fetcher.fetch(video_id)
+        except PlayerBotChallenge:
+            if os.getenv("TRANSCRIPT_FALLBACK_ENABLED", "true").lower() != "true":
+                raise
+            return fetch_provider_transcript(video_id, languages, fetcher.audio_language)
         return select_track(video_id, tracks, fetcher.audio_language, languages).fetch()
 
 
@@ -185,7 +249,7 @@ def serialize_transcript(video_id: str, transcript) -> dict:
     response = {
         "videoId": video_id,
         "text": " ".join(entry.get("text", "") for entry in transcript_items),
-        "source": "youtube_transcript_api",
+        "source": "freetranscriptapi" if isinstance(transcript, ProviderTranscript) else "youtube_transcript_api",
     }
     if transcript.language:
         response["language"] = transcript.language
@@ -291,6 +355,10 @@ def retrieve_transcript(video_id: str) -> dict:
         return serialize_transcript(video_id, transcript)
     except CouldNotRetrieveTranscript:
         raise HTTPException(status_code=404, detail="Transcript not available for this video")
+    except HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 429:
+            raise HTTPException(status_code=429, detail="Transcript provider rate limit reached") from None
+        raise HTTPException(status_code=502, detail="Transcript provider unavailable") from None
     except Exception:
         raise HTTPException(status_code=500, detail="Unexpected error retrieving transcript")
 

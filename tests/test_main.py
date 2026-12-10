@@ -6,6 +6,40 @@ import main
 
 
 class MainTestCase(unittest.TestCase):
+    def test_only_player_challenge_uses_provider(self):
+        from youtube_transcript_api import AgeRestricted, IpBlocked, VideoUnavailable
+        player = main.LanguageAwareFetcher(Mock(), None)
+        with self.assertRaises(main.PlayerBotChallenge):
+            player._assert_playability({"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you’re not a bot"}, "iiC-E8vl7Fw")
+        for error in (AgeRestricted, VideoUnavailable, IpBlocked, main.RequestBlocked, main.PlayerBotChallenge):
+            with self.subTest(error=error), patch.object(main.LanguageAwareFetcher, "fetch", side_effect=error("iiC-E8vl7Fw")), patch("main.fetch_provider_transcript") as provider:
+                if error is main.PlayerBotChallenge:
+                    with patch.dict(main.os.environ, TRANSCRIPT_FALLBACK_ENABLED="false"):
+                        with self.assertRaises(error):
+                            main.fetch_best_transcript("iiC-E8vl7Fw")
+                    provider.assert_not_called()
+                    with patch.dict(main.os.environ, TRANSCRIPT_FALLBACK_ENABLED="true"):
+                        self.assertIs(main.fetch_best_transcript("iiC-E8vl7Fw"), provider.return_value)
+                else:
+                    with self.assertRaises(error):
+                        main.fetch_best_transcript("iiC-E8vl7Fw")
+                    provider.assert_not_called()
+
+    def test_provider_validates_language_and_segments(self):
+        listing = {"languages": [{"code": "fr", "auto_generated": True}, {"code": "pl", "auto_generated": False}]}
+        rows = [{"text": "Bonjour", "start": 0.1, "duration": 1.0}]
+        for language, segments, error in (("en", rows, main.NoTranscriptFound), ("fr", [], main.TranscriptsDisabled),
+                                          ("fr", [dict(rows[0], start=-1)], ValueError), ("fr", rows, None)):
+            with self.subTest(language=language, segments=segments), patch("main.provider_json", side_effect=[
+                listing, {"language": language, "transcript": segments}]) as api:
+                if error:
+                    with self.assertRaises(error):
+                        main.fetch_provider_transcript("iiC-E8vl7Fw", None, "")
+                else:
+                    track = main.fetch_provider_transcript("iiC-E8vl7Fw", None, "")
+                    self.assertEqual(track.to_raw_data(), rows)
+                self.assertEqual(api.call_args.args[-1]["lang"], "fr")
+
     def test_accepts_supported_youtube_urls(self) -> None:
         cases = [
             "https://youtu.be/dQw4w9WgXcQ",
