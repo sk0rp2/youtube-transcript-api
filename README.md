@@ -23,10 +23,9 @@ Simple FastAPI application to fetch YouTube transcripts for a given video ID and
 2. Create a `.env` file in the project root with your API key:
    ```env
    API_KEY=your-secret-key
-   TRANSCRIPT_LANGUAGES=pl,en
    ```
    The application loads this file automatically via `python-dotenv`.
-   `TRANSCRIPT_LANGUAGES` is optional. When set, the API tries languages in the given order and still prefers manually created subtitles over auto-generated ones for each language.
+   By default, captions follow the original audio language reported by the player or inferred from a single automatic-caption language. Polish is the fallback. If neither language is available, the API reports unavailable captions. Explicit MCP language requests take precedence.
 3. Start the server:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000
@@ -122,7 +121,7 @@ GitHub Actions runs on Python 3.12 and 3.14 without production secrets.
    create additional services/costs.
 2. Keep the existing `Procfile` command and public port; `/health` is unchanged.
    Configure OAuth separately, then prepare the variables above. Preserve
-   `API_KEY` and `TRANSCRIPT_LANGUAGES`. Do not expose secret values in screenshots.
+   `API_KEY`. Do not expose secret values in screenshots.
 3. If an isolated preview is authorized, deploy this branch there using a separate
    resource URL and matching OAuth audience. Verify REST, unauthenticated MCP 401,
    metadata, login, tools/list and a real transcript call.

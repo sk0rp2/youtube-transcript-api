@@ -30,7 +30,9 @@ from starlette.concurrency import run_in_threadpool
 
 from snapshots import Snapshots
 from mcp_server import OAuthConfig, build_mcp
-from youtube_transcript_api import CouldNotRetrieveTranscript, TranscriptsDisabled, YouTubeTranscriptApi
+from requests import Session
+from youtube_transcript_api import CouldNotRetrieveTranscript, NoTranscriptFound, TranscriptsDisabled
+from youtube_transcript_api._transcripts import TranscriptListFetcher
 
 load_dotenv()
 
@@ -38,12 +40,6 @@ VIDEO_ID_PATTERN = re.compile(r"^[0-9A-Za-z_-]{11}$")
 
 # Read API key from environment. Do not hard-code secrets in the code.
 API_KEY: Optional[str] = os.getenv("API_KEY")
-TRANSCRIPT_LANGUAGES = [
-    language.strip()
-    for language in os.getenv("TRANSCRIPT_LANGUAGES", "").split(",")
-    if language.strip()
-]
-
 # Header object to extract the API key from requests. Setting ``auto_error=False``
 # allows us to handle missing keys manually.
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
@@ -108,30 +104,79 @@ def extract_video_id_from_url(url: str) -> Optional[str]:
     return None
 
 
-def fetch_best_transcript(video_id: str, languages=None):
-    """Fetch the best available transcript for a video.
+def language_tag(value):
+    """Normalize usable YouTube language tags, excluding undefined/multilingual tags."""
+    if not isinstance(value, str):
+        return ""
+    tag = value.strip().replace("_", "-").lower()
+    if tag.split("-")[0] in {"und", "mul", "zxx"}:
+        return ""
+    return tag if re.fullmatch(r"[a-z]{2,3}(?:-[a-z0-9]{1,8})*", tag) else ""
 
-    When ``TRANSCRIPT_LANGUAGES`` is configured, language order is respected
-    first and manual transcripts are preferred over auto-generated ones within
-    each language. If none of the preferred languages is available, the
-    function falls back to the first available transcript, still preferring
-    manual transcripts.
-    """
-    transcript_list = YouTubeTranscriptApi().list(video_id)
-    transcripts = list(transcript_list)
-    if not transcripts:
+
+def player_audio_language(player):
+    details = player.get("videoDetails") or {}
+    microformat = (player.get("microformat") or {}).get("playerMicroformatRenderer") or {}
+    for info in (details, microformat):
+        tag = language_tag(info.get("defaultAudioLanguage"))
+        if tag:
+            return tag
+
+    original = set()
+    for fmt in (player.get("streamingData") or {}).get("adaptiveFormats", []):
+        audio = fmt.get("audioTrack") or {}
+        # The default playback track may be a localized dub. Use only a track
+        # explicitly marked as original. The player request uses English labels.
+        if audio.get("audioIsOriginal") or re.search(r"\boriginal\b", audio.get("displayName", ""), re.I):
+            tag = language_tag(audio.get("id", "").split(".")[0])
+            if tag:
+                original.add(tag)
+    return next(iter(original)) if len(original) == 1 else ""
+
+
+class LanguageAwareFetcher(TranscriptListFetcher):
+    """Read audio metadata from the same player response as the captions (API 1.2.4)."""
+
+    audio_language = ""
+
+    def _extract_captions_json(self, innertube_data, video_id):
+        captions = super()._extract_captions_json(innertube_data, video_id)
+        self.audio_language = player_audio_language(innertube_data)
+        return captions
+
+
+def select_track(video_id, transcript_list, audio_language, languages):
+    tracks = list(transcript_list)
+    if not tracks:
         raise TranscriptsDisabled(video_id)
+    if not audio_language:
+        # A unique ASR language is evidence about speech. Manual captions alone
+        # may be translations, and multiple ASR languages may represent dubs.
+        detected = {language_tag(t.language_code) for t in tracks if t.is_generated}
+        detected.discard("")
+        if len(detected) == 1:
+            audio_language = detected.pop()
 
-    for language_code in (languages or TRANSCRIPT_LANGUAGES):
-        language_matches = [
-            transcript for transcript in transcripts if transcript.language_code == language_code
-        ]
-        if language_matches:
-            language_matches.sort(key=lambda transcript: transcript.is_generated)
-            return language_matches[0].fetch()
+    choices = [*(languages or []), audio_language, "pl"]
+    for code in map(language_tag, choices):
+        if not code:
+            continue
+        base = code.split("-")[0]
+        matches = [t for t in tracks if language_tag(t.language_code).split("-")[0] == base]
+        if matches:
+            return min(matches, key=lambda t: (
+                language_tag(t.language_code) != code, t.is_generated,
+                language_tag(t.language_code) != base, t.language_code,
+            ))
+    raise NoTranscriptFound(video_id, [c for c in choices if c], transcript_list)
 
-    transcripts.sort(key=lambda transcript: transcript.is_generated)
-    return transcripts[0].fetch()
+
+def fetch_best_transcript(video_id: str, languages=None):
+    with Session() as session:
+        session.headers.update({"Accept-Language": "en-US"})
+        fetcher = LanguageAwareFetcher(session, None)
+        tracks = fetcher.fetch(video_id)
+        return select_track(video_id, tracks, fetcher.audio_language, languages).fetch()
 
 
 def serialize_transcript(video_id: str, transcript) -> dict:
