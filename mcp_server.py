@@ -124,7 +124,7 @@ def build_mcp(config, fetch_track, extract_video_id, snapshots):
         except (TranscriptsDisabled, NoTranscriptFound):
             raise ToolError("captions_unavailable") from None
         except (RequestException, YouTubeRequestFailed) as exc:
-            cause = exc.__cause__ or exc.__context__ or exc
+            cause = exc if getattr(exc, "response", None) is not None else (exc.__cause__ or exc.__context__ or exc)
             status = getattr(getattr(cause, 'response', None), "status_code", None)
             code = {403: "upstream_blocked", 429: "rate_limited"}.get(status, "upstream_unavailable")
             raise ToolError(code) from None

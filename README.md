@@ -26,6 +26,8 @@ Simple FastAPI application to fetch YouTube transcripts for a given video ID and
    ```
    The application loads this file automatically via `python-dotenv`.
    By default, captions follow the original audio language reported by the player or inferred from a single automatic-caption language. Polish is the fallback. If neither language is available, the API reports unavailable captions. Explicit MCP language requests take precedence.
+
+   When the YouTube player requests anti-bot verification, the server can retrieve existing captions from FreeTranscriptAPI. It sends the video ID to the provider's language listing, then requests the selected language and verifies the returned language. This uses the anonymous tier and requires no provider key. A provider quota error is reported to the caller without retrying. Set `TRANSCRIPT_FALLBACK_ENABLED=false` to disable these requests. See the [provider terms](https://freetranscriptapi.com/terms) for usage limits and caching.
 3. Start the server:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000
