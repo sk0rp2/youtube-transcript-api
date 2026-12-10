@@ -55,76 +55,35 @@ class MainTestCase(unittest.TestCase):
             },
         )
 
-    def test_fetch_best_transcript_falls_back_to_non_english_available_subtitles(self) -> None:
-        fetched = Mock()
-        fetched.to_raw_data.return_value = [{"text": "Czesc"}]
-        fetched.language = "Polish (auto-generated)"
+    def test_default_language_selection(self):
+        def track(code, generated=False):
+            return Mock(language_code=code, is_generated=generated)
+        fr, pl, en, asr = track("fr"), track("pl"), track("en"), track("fr", True)
+        cases = [
+            ([en, pl, fr], "fr", None, fr),
+            ([en, pl, asr, fr], "", None, fr),
+            ([en, pl], "de", None, pl),
+            ([en, pl], "", None, pl),
+            ([en, pl, asr], "de", None, pl),
+            ([en, pl, asr], "fr", ["en"], en),
+            ([asr, track("en", True), pl], "", None, pl),
+            ([en, pl, fr], "fr-CA", None, fr),
+        ]
+        for tracks, audio, requested, expected in cases:
+            for order in (tracks, list(reversed(tracks))):
+                with self.subTest(audio=audio, requested=requested, tracks=order):
+                    self.assertIs(main.select_track("iiC-E8vl7Fw", order, audio, requested), expected)
+        with self.assertRaises(main.NoTranscriptFound):
+            main.select_track("iiC-E8vl7Fw", [en, fr], "", None)
 
-        transcript = Mock()
-        transcript.is_generated = True
-        transcript.fetch.return_value = fetched
-
-        transcript_list = Mock()
-        transcript_list.__iter__ = Mock(return_value=iter([transcript]))
-
-        with patch("main.YouTubeTranscriptApi") as api_class:
-            api_class.return_value.list.return_value = transcript_list
-
-            result = main.fetch_best_transcript("RXjmlRn5Vk4")
-
-        self.assertIs(result, fetched)
-
-    def test_fetch_best_transcript_prefers_configured_language_order(self) -> None:
-        fetched_pl = Mock()
-        fetched_en = Mock()
-
-        transcript_pl = Mock()
-        transcript_pl.language_code = "pl"
-        transcript_pl.is_generated = True
-        transcript_pl.fetch.return_value = fetched_pl
-
-        transcript_en = Mock()
-        transcript_en.language_code = "en"
-        transcript_en.is_generated = False
-        transcript_en.fetch.return_value = fetched_en
-
-        transcript_list = Mock()
-        transcript_list.__iter__ = Mock(return_value=iter([transcript_en, transcript_pl]))
-
-        with patch("main.YouTubeTranscriptApi") as api_class, patch.object(
-            main, "TRANSCRIPT_LANGUAGES", ["pl", "en"]
-        ):
-            api_class.return_value.list.return_value = transcript_list
-
-            result = main.fetch_best_transcript("RXjmlRn5Vk4")
-
-        self.assertIs(result, fetched_pl)
-
-    def test_fetch_best_transcript_prefers_manual_over_generated_for_same_language(self) -> None:
-        fetched_manual = Mock()
-        fetched_auto = Mock()
-
-        transcript_auto = Mock()
-        transcript_auto.language_code = "pl"
-        transcript_auto.is_generated = True
-        transcript_auto.fetch.return_value = fetched_auto
-
-        transcript_manual = Mock()
-        transcript_manual.language_code = "pl"
-        transcript_manual.is_generated = False
-        transcript_manual.fetch.return_value = fetched_manual
-
-        transcript_list = Mock()
-        transcript_list.__iter__ = Mock(return_value=iter([transcript_auto, transcript_manual]))
-
-        with patch("main.YouTubeTranscriptApi") as api_class, patch.object(
-            main, "TRANSCRIPT_LANGUAGES", ["pl", "en"]
-        ):
-            api_class.return_value.list.return_value = transcript_list
-
-            result = main.fetch_best_transcript("RXjmlRn5Vk4")
-
-        self.assertIs(result, fetched_manual)
+    def test_player_metadata_ignores_default_dub(self):
+        player = {"streamingData": {"adaptiveFormats": [
+            {"audioTrack": {"id": "en.1", "audioIsDefault": True}},
+            {"audioTrack": {"id": "de.4", "displayName": "German (original)"}},
+        ]}}
+        self.assertEqual(main.player_audio_language(player), "de")
+        player["videoDetails"] = {"defaultAudioLanguage": "fr-CA"}
+        self.assertEqual(main.player_audio_language(player), "fr-ca")
 
     def test_get_transcript_from_url_uses_extracted_video_id(self) -> None:
         transcript = Mock()
